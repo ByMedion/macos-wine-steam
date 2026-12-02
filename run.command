@@ -31,7 +31,16 @@ MERLOT_STEAM_LOG="${MERLOT_STEAM_LOG:-${TMPDIR:-/tmp}/merlot-steam.log}"
 # Set to force|enable|disable to override, or leave empty to keep default.
 WINE_MOUSE_WARP_OVERRIDE="${WINE_MOUSE_WARP_OVERRIDE:-}"
 
-WINE_URL="https://github.com/Gcenx/macOS_Wine_builds/releases/download/${WINE_VERSION}/wine-staging-${WINE_VERSION}-osx64.tar.xz"
+# Gcenx renamed release assets from "-osx64" to "-macos-x64" in the 11.x series.
+# Try the current name first, then the legacy one so older WINE_VERSIONs still work.
+WINE_BASE_URL="https://github.com/Gcenx/macOS_Wine_builds/releases/download/${WINE_VERSION}"
+WINE_URLS=(
+  "${WINE_BASE_URL}/wine-staging-${WINE_VERSION}-macos-x64.tar.xz"
+  "${WINE_BASE_URL}/wine-staging-${WINE_VERSION}-osx64.tar.xz"
+)
+if [[ -n "${WINE_URL:-}" ]]; then
+  WINE_URLS=("${WINE_URL}")
+fi
 STEAM_URL="https://cdn.cloudflare.steamstatic.com/client/installer/SteamSetup.exe"
 DXMT_URL="https://github.com/3Shain/dxmt/releases/download/v${DXMT_VERSION}/dxmt-v${DXMT_VERSION}-builtin.tar.gz"
 
@@ -76,7 +85,22 @@ ensure_wine_installed() {
   fi
 
   mkdir -p "${WINE_ROOT}"
-  curl -L --fail --retry 5 --retry-delay 1 "${WINE_URL}" | tar xJf - -C "${WINE_ROOT}"
+  local tmp_archive url downloaded=""
+  tmp_archive="$(mktemp /tmp/wine-staging.XXXXXX)"
+  for url in "${WINE_URLS[@]}"; do
+    echo "Trying ${url}"
+    if curl -L --fail --retry 5 --retry-delay 1 -o "${tmp_archive}" "${url}"; then
+      downloaded="${url}"
+      break
+    fi
+  done
+  if [[ -z "${downloaded}" ]]; then
+    rm -f "${tmp_archive}"
+    die "Could not download Wine ${WINE_VERSION}. Check https://github.com/Gcenx/macOS_Wine_builds/releases for the asset name, or set WINE_URL."
+  fi
+
+  tar xJf "${tmp_archive}" -C "${WINE_ROOT}"
+  rm -f "${tmp_archive}"
   [[ -x "${WINE_BIN}" ]] || die "Wine binary not found after extraction: ${WINE_BIN}"
 }
 
