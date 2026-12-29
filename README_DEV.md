@@ -31,6 +31,9 @@ https://www.reddit.com/r/macgaming/comments/1r8vsnj/how_to_play_windows_steam_ga
     - downloads and installs into `DXMT_ROOT` (defaults to `~/DXMT`)
     - enables it via `WINEDLLPATH_PREPEND`
     - defaults `DXMT_LOG_LEVEL` to `error` unless already set by the caller
+    - builds `winemac.so` from the Wine and Wine Staging sources of `WINE_SRC_VERSION` with `wine-dxmt/winemac-dxmt.patch`, and installs it into Wine (Wine's copy is backed up). Stock Wine 11.x does not export the `macdrv_functions` table that DXMT uses to attach its Metal layer to a window, so without the patch D3D11 games quit with "Failed to create metal view".
+      - the build runs once per Wine version and patch, in `MERLOT_BUILD_DIR`, and takes several minutes. It needs the Xcode Command Line Tools and Homebrew (`mingw-w64`, `bison`, `autoconf` and `automake` are installed if missing).
+      - the build stops if its `ntdll.so` or `win32u.so` exports differ from the installed Wine, because then the sources do not match the bundle
   - Opt-in (Apple Game Porting Toolkit / D3DMetal):
     - activated by setting `GPTK_PATH` to the GPTK root or directly to the folder containing its DLLs
     - common layouts are probed (`<path>`, `<path>/redist/lib/external`, `<path>/lib/external`, `<path>/lib`, `<path>/Libraries`)
@@ -59,7 +62,7 @@ Defaults are the values in `run.command`.
   - Wine build version to download (default: `11.10`)
   - Must exist as a `wine-staging-${WINE_VERSION}-osx64.tar.xz` asset in the [Gcenx macOS Wine builds](https://github.com/Gcenx/macOS_Wine_builds/releases). Gcenx prunes older releases periodically, so this default will need bumping over time.
 - `DXMT_VERSION`
-  - DXMT release version to download (default: `0.74`)
+  - DXMT release version to download (default: `0.81`)
 - `WINE_ROOT`
   - Where Wine is extracted (default: `~/wine-$WINE_VERSION`)
 - `WINEPREFIX`
@@ -74,6 +77,14 @@ Defaults are the values in `run.command`.
 - `GPTK_PATH`
   - Empty (default) uses DXMT. When set, switches the D3D backend to Apple's Game Porting Toolkit (D3DMetal) and skips the DXMT download.
   - Point at either the GPTK root directory or the folder containing its DLLs.
+- `MERLOT_WINEMAC_PATCH`
+  - `1` (default) builds and installs the patched `winemac.so`. `0` restores Wine's original.
+- `MERLOT_WINEMAC_SO`
+  - Path to a prebuilt patched `winemac.so`. Skips the build.
+- `MERLOT_BUILD_DIR`
+  - Where the patched `winemac.so` is built and kept (default: `~/Library/Caches/merlot-wine`).
+- `WINE_SRC_VERSION`, `WINE_SRC_URL`, `WINE_SRC_SHA256`, `STAGING_SRC_URL`, `STAGING_SRC_SHA256`
+  - Source release for the build (default: `WINE_VERSION` without a suffix such as `_1`), and optional download URLs and checksums.
 - `MERLOT_DETACH`
   - `1` (default) detaches Steam from the launching Terminal so the window can be closed without killing Steam.
   - `0` keeps the old foreground behavior.
@@ -102,6 +113,7 @@ Targets derived from environment variables (defaults are the values in `uninstal
 - `WINE_ROOT`
 - `WINEPREFIX`
 - `DXMT_ROOT`
+- `MERLOT_BUILD_DIR`
 - `STEAM_SETUP`
 - `WINEPREFIX_ALIAS_NAME`
 
@@ -178,3 +190,4 @@ cp merlot_configs/template.conf.example merlot_configs/my-game.conf
 - `merlot_configs/*.conf` - per-game launcher metadata and `run.command` environment overrides
 - `merlot_configs/template.conf.example` - starting point for new game configs; not built by the script
 - `install_merlot.command` - assembles and installs the `Merlot Apps/` folder
+- `wine-dxmt/winemac-dxmt.patch` - Wine patch that exports `macdrv_functions` for DXMT

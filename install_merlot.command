@@ -9,6 +9,9 @@ INSTALL_DIR="${INSTALL_ROOT}/Merlot Apps"
 DEFAULT_ICON_PATH="${SCRIPT_DIR}/app/merlot/AppIcon.icns"
 LAUNCHER_TEMPLATE="${TEMPLATE_DIR}/MerlotLauncher"
 LAUNCHER_NAME="MerlotLauncher"
+# run.command looks for these next to the apps (SCRIPT_DIR is the install dir).
+WEBHELPER_WRAPPER_DIR="${SCRIPT_DIR}/steamwebhelper-wrapper"
+WINE_DXMT_DIR="${SCRIPT_DIR}/wine-dxmt"
 
 log() {
   printf "==> %s\n" "$1"
@@ -204,6 +207,8 @@ main() {
   done < <(collect_config_paths "$@")
 
   (( ${#config_paths[@]} > 0 )) || die "No configs selected"
+  [[ -f "${WEBHELPER_WRAPPER_DIR}/wrapper.c" ]] || die "Missing ${WEBHELPER_WRAPPER_DIR}/wrapper.c"
+  [[ -f "${WINE_DXMT_DIR}/winemac-dxmt.patch" ]] || die "Missing ${WINE_DXMT_DIR}/winemac-dxmt.patch"
 
   ensure_sudo_ready
   temp_root="$(mktemp -d /tmp/merlot-apps.XXXXXX)"
@@ -215,6 +220,8 @@ main() {
   for config_path in "${config_paths[@]}"; do
     build_from_config "${config_path}" "${output_dir}"
   done
+
+  cp -R "${WEBHELPER_WRAPPER_DIR}" "${WINE_DXMT_DIR}" "${output_dir}/"
 
   log "Installing to ${INSTALL_DIR}"
   sudo rm -rf "${INSTALL_DIR}"

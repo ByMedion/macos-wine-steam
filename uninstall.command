@@ -3,15 +3,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-WINE_VERSION="${WINE_VERSION:-11.10}"
+WINE_VERSION="${WINE_VERSION:-11.23}"
 WINE_ROOT="${WINE_ROOT:-$HOME/wine-${WINE_VERSION}}"
 WINEPREFIX="${WINEPREFIX:-$HOME/.wine-steam-11}"
 DXMT_ROOT="${DXMT_ROOT:-$HOME/DXMT}"
+MERLOT_BUILD_DIR="${MERLOT_BUILD_DIR:-$HOME/Library/Caches/merlot-wine}"
 STEAM_SETUP="${STEAM_SETUP:-/tmp/SteamSetup.exe}"
 WINEPREFIX_ALIAS_NAME="${WINEPREFIX_ALIAS_NAME:-WINEPREFIX}"
 MERLOT_APPS_DIR_NAME="Merlot Apps"
 SYSTEM_APPLICATIONS_DIR="/Applications"
-TOTAL_STEPS=6
+TOTAL_STEPS=7
 CURRENT_STEP=0
 
 log() {
@@ -127,7 +128,8 @@ main() {
   echo "3. Installed Merlot app folder: ${SYSTEM_APPLICATIONS_DIR}/${MERLOT_APPS_DIR_NAME}"
   echo "4. WINEPREFIX: ${WINEPREFIX}"
   echo "5. DXMT_ROOT: ${DXMT_ROOT}"
-  echo "6. WINE_ROOT: ${WINE_ROOT}"
+  echo "6. MERLOT_BUILD_DIR: ${MERLOT_BUILD_DIR}"
+  echo "7. WINE_ROOT: ${WINE_ROOT}"
 
   log "Removing artifacts from run.command and Merlot app folders"
   remove_file "${STEAM_SETUP}" "Steam installer file"
@@ -135,6 +137,7 @@ main() {
   remove_dir_sudo "${SYSTEM_APPLICATIONS_DIR}/${MERLOT_APPS_DIR_NAME}" "Installed Merlot app folder"
   remove_dir "${WINEPREFIX}" "Wine prefix directory"
   remove_dir "${DXMT_ROOT}" "DXMT directory"
+  remove_dir "${MERLOT_BUILD_DIR}" "winemac.so build directory"
   remove_dir "${WINE_ROOT}" "Wine root directory"
 
   log "Done"

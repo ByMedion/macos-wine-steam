@@ -1,0 +1,202 @@
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 1aeeea8..3a960ce 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -30,6 +30,8 @@
+ 
+ #include <IOKit/pwr_mgt/IOPMLib.h>
+ 
++static void dxmt_export_functions(void);
++
+ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
+ 
+ 
+@@ -2187,4 +2189,188 @@ void init_win_context(void)
+     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+     pthread_mutex_init(&win_data_mutex, &attr);
+     pthread_mutexattr_destroy(&attr);
++    dxmt_export_functions();
++}
++
++/* ===== DXMT compatibility (appended to dlls/winemac.drv/window.c) =====
++ *
++ * DXMT (Direct3D 10/11 on Metal) looks up a "macdrv_functions" table with
++ * dlsym(RTLD_DEFAULT) and calls get_win_data(hwnd)->client_cocoa_view to find
++ * the view it attaches its CAMetalLayer to. Stock Wine stopped exporting that
++ * table, and its macdrv_win_data no longer has that layout, so DXMT fails with
++ * "Failed to create metal view" and D3D11 games quit at startup.
++ *
++ * This exports the table with DXMT's expected (Wine 8.16) layout. The view is
++ * a regular Wine client surface, the same thing Vulkan/MoltenVK presents to,
++ * so win32u keeps it sized and positioned with the window. Unlike Vulkan,
++ * DXMT presents straight to its CAMetalLayer and never calls
++ * client_surface_present, so the surface is not left in data->client_view:
++ * the GDI window surface hides that view on every flush, which would black
++ * the game out after the first repaint.
++ *
++ * Based on https://github.com/cyyever/wine/commit/c5375ee66cb (Wine 11.9),
++ * see https://github.com/3Shain/dxmt/issues/170.
++ */
++
++#include <dlfcn.h>
++
++/* Layout DXMT reads (src/winemetal/unix/winemetal_unix.c). */
++struct dxmt_win_data
++{
++    HWND             hwnd;
++    WineWindow      *cocoa_window;
++    WineContentView *cocoa_view;
++    WineContentView *client_cocoa_view;
++    /* private: */
++    struct client_surface *client;
++    WineMetalView   *metal_view;
++    struct list      entry;
++};
++
++static pthread_mutex_t dxmt_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct list dxmt_surfaces = LIST_INIT(dxmt_surfaces);
++
++static struct dxmt_win_data *dxmt_get_win_data(HWND hwnd)
++{
++    struct macdrv_client_surface *surface;
++    struct client_surface *client;
++    struct macdrv_win_data *data;
++    struct dxmt_win_data *wd;
++    WineWindow *cocoa_window;
++
++    if (!(data = get_win_data(hwnd))) return NULL;
++    cocoa_window = data->cocoa_window;
++    release_win_data(data);
++    if (!cocoa_window) return NULL;
++
++    /* Creating the surface sizes it to the window and presents it, which
++     * shows its view and makes it the window's client_view. */
++    if (!(client = macdrv_CreateClientSurface(hwnd, 0, FALSE))) return NULL;
++    surface = impl_from_client_surface(client);
++    if (!surface->cocoa_view)
++    {
++        client_surface_release(client);
++        return NULL;
++    }
++    if ((data = get_win_data(hwnd)))
++    {
++        if (data->client_view == surface->cocoa_view) data->client_view = NULL;
++        release_win_data(data);
++    }
++    macdrv_set_view_hidden(surface->cocoa_view, FALSE);
++
++    if (!(wd = calloc(1, sizeof(*wd))))
++    {
++        client_surface_release(client);
++        return NULL;
++    }
++    wd->hwnd = hwnd;
++    wd->cocoa_window = cocoa_window;
++    wd->cocoa_view = surface->cocoa_view;
++    wd->client_cocoa_view = surface->cocoa_view;
++    wd->client = client;
++
++    pthread_mutex_lock(&dxmt_mutex);
++    list_add_tail(&dxmt_surfaces, &wd->entry);
++    pthread_mutex_unlock(&dxmt_mutex);
++    TRACE("hwnd %p view %p\n", hwnd, surface->cocoa_view);
++    return wd;
++}
++
++static void dxmt_free(struct dxmt_win_data *wd)
++{
++    list_remove(&wd->entry);
++    client_surface_release(wd->client);
++    free(wd);
++}
++
++/* DXMT calls this right after creating its metal view. Keep the surface for
++ * as long as that view lives; drop it if no view was made. */
++static void dxmt_release_win_data(struct dxmt_win_data *wd)
++{
++    if (!wd) return;
++    pthread_mutex_lock(&dxmt_mutex);
++    if (!wd->metal_view) dxmt_free(wd);
++    pthread_mutex_unlock(&dxmt_mutex);
++}
++
++static WineMetalView *dxmt_view_create_metal_view(WineContentView *view, MTLDevice_id device)
++{
++    WineMetalView *metal_view = macdrv_view_create_metal_view(view, device);
++    struct dxmt_win_data *wd;
++
++    if (!metal_view) return NULL;
++    pthread_mutex_lock(&dxmt_mutex);
++    LIST_FOR_EACH_ENTRY(wd, &dxmt_surfaces, struct dxmt_win_data, entry)
++    {
++        if (wd->client_cocoa_view == view && !wd->metal_view)
++        {
++            wd->metal_view = metal_view;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&dxmt_mutex);
++    return metal_view;
++}
++
++static void dxmt_view_release_metal_view(WineMetalView *metal_view)
++{
++    struct dxmt_win_data *wd;
++
++    macdrv_view_release_metal_view(metal_view);
++    pthread_mutex_lock(&dxmt_mutex);
++    LIST_FOR_EACH_ENTRY(wd, &dxmt_surfaces, struct dxmt_win_data, entry)
++    {
++        if (wd->metal_view == metal_view)
++        {
++            dxmt_free(wd);
++            break;
++        }
++    }
++    pthread_mutex_unlock(&dxmt_mutex);
++}
++
++static WineWindow *dxmt_get_cocoa_window(HWND hwnd, BOOL require_on_screen)
++{
++    return macdrv_get_cocoa_window(hwnd, require_on_screen);
++}
++
++struct dxmt_macdrv_functions
++{
++    void (*macdrv_init_display_devices)(BOOL);
++    struct dxmt_win_data *(*get_win_data)(HWND);
++    void (*release_win_data)(struct dxmt_win_data *);
++    WineWindow *(*macdrv_get_cocoa_window)(HWND, BOOL);
++    MTLDevice_id (*macdrv_create_metal_device)(void);
++    void (*macdrv_release_metal_device)(MTLDevice_id);
++    WineMetalView *(*macdrv_view_create_metal_view)(WineContentView *, MTLDevice_id);
++    CAMetalLayer *(*macdrv_view_get_metal_layer)(WineMetalView *);
++    void (*macdrv_view_release_metal_view)(WineMetalView *);
++    void (*on_main_thread)(void *);
++};
++
++__attribute__((visibility("default")))
++struct dxmt_macdrv_functions macdrv_functions =
++{
++    NULL,
++    dxmt_get_win_data,
++    dxmt_release_win_data,
++    dxmt_get_cocoa_window,
++    macdrv_create_metal_device,
++    macdrv_release_metal_device,
++    dxmt_view_create_metal_view,
++    macdrv_view_get_metal_layer,
++    dxmt_view_release_metal_view,
++    NULL,
++};
++
++/* Wine loads driver unixlibs with dlopen(RTLD_NOW), which macOS treats as
++ * global, but make sure dlsym(RTLD_DEFAULT) sees the table even if that
++ * changes to RTLD_LOCAL. */
++static void dxmt_export_functions(void)
++{
++    Dl_info info;
++
++    if (dladdr(&macdrv_functions, &info) && info.dli_fname)
++        dlopen(info.dli_fname, RTLD_NOW | RTLD_GLOBAL | RTLD_NOLOAD);
+ }
