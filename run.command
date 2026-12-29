@@ -56,6 +56,23 @@ MERLOT_WEBHELPER_WRAPPER="${MERLOT_WEBHELPER_WRAPPER:-1}"
 # Read by the wrapper itself; empty means its built-in default.
 export MERLOT_WEBHELPER_FLAGS="${MERLOT_WEBHELPER_FLAGS:-}"
 [[ -n "${MERLOT_WEBHELPER_FLAGS}" ]] || unset MERLOT_WEBHELPER_FLAGS
+# Stock Wine 11.x does not export the macdrv_functions table that DXMT uses to
+# attach its Metal layer to a window, so D3D11 games fail with "Failed to
+# create metal view". 1=build winemac.so from the Wine and Wine Staging
+# sources with wine-dxmt/winemac-dxmt.patch, and install it into Wine
+# (Default). 0=restore Wine's original winemac.so.
+MERLOT_WINEMAC_PATCH="${MERLOT_WINEMAC_PATCH:-1}"
+# Use this prebuilt patched winemac.so instead of building one.
+MERLOT_WINEMAC_SO="${MERLOT_WINEMAC_SO:-}"
+# Where the patched winemac.so is built and kept.
+MERLOT_BUILD_DIR="${MERLOT_BUILD_DIR:-$HOME/Library/Caches/merlot-wine}"
+# Source release that matches the installed Wine bundle (WINE_VERSION without
+# a Gcenx rebuild suffix such as _1). *_URL and *_SHA256 as for WINE_URL.
+WINE_SRC_VERSION="${WINE_SRC_VERSION:-${WINE_VERSION%%_*}}"
+WINE_SRC_URL="${WINE_SRC_URL:-}"
+WINE_SRC_SHA256="${WINE_SRC_SHA256:-}"
+STAGING_SRC_URL="${STAGING_SRC_URL:-}"
+STAGING_SRC_SHA256="${STAGING_SRC_SHA256:-}"
 # Default before we added this: the value is not set in registry (Wine internal default).
 # Set to force|enable|disable to override, or leave empty to keep default.
 WINE_MOUSE_WARP_OVERRIDE="${WINE_MOUSE_WARP_OVERRIDE:-}"
@@ -779,6 +796,188 @@ enable_gptk_env() {
 }
 
 # ---------------------------------------------------------------------------
+# Patched winemac.so (lets DXMT draw into game windows)
+# ---------------------------------------------------------------------------
+
+WINEMAC_PATCH="${SCRIPT_DIR}/wine-dxmt/winemac-dxmt.patch"
+
+# Wine's source release for WINE_SRC_VERSION: 11.0 and 11.0.x are under 11.0/,
+# development releases (11.23) under 11.x/.
+wine_src_url() {
+  local v="${WINE_SRC_VERSION}" major minor
+  major="${v%%.*}"
+  minor="${v#*.}"
+  minor="${minor%%.*}"
+  if [[ "${minor}" == "0" ]]; then
+    printf '%s\n' "https://dl.winehq.org/wine/source/${major}.0/wine-${v}.tar.xz"
+  else
+    printf '%s\n' "https://dl.winehq.org/wine/source/${major}.x/wine-${v}.tar.xz"
+  fi
+}
+
+wine_src_candidates() {
+  printf '%s\t\n' "${WINE_SRC_URL:-$(wine_src_url)}"
+}
+
+staging_src_candidates() {
+  printf '%s\t\n' "${STAGING_SRC_URL:-https://github.com/wine-staging/wine-staging/archive/refs/tags/v${WINE_SRC_VERSION}.tar.gz}"
+}
+
+# Cached build, keyed by Wine version and patch contents.
+winemac_patched_so() {
+  local sum
+  sum="$(sha256_of "${WINEMAC_PATCH}")"
+  printf '%s\n' "${MERLOT_BUILD_DIR}/winemac-${WINE_SRC_VERSION}-${sum:0:12}.so"
+}
+
+winemac_installed_so() {
+  printf '%s\n' "$(wine_lib_dir)/x86_64-unix/winemac.so"
+}
+
+winemac_backup_so() {
+  printf '%s\n' "$(wine_dxmt_backup_dir)/x86_64-unix/winemac.so"
+}
+
+winemac_is_patched() {
+  grep -q macdrv_functions "$(winemac_installed_so)" 2>/dev/null
+}
+
+ensure_winemac_build_tools() {
+  local missing=() f
+  command -v python3 >/dev/null 2>&1 || die "Building winemac.so needs python3. Install the Xcode Command Line Tools: xcode-select --install"
+  command -v clang >/dev/null 2>&1 || die "Building winemac.so needs clang. Install the Xcode Command Line Tools: xcode-select --install"
+  ensure_mingw
+  command -v brew >/dev/null 2>&1 || die "Building winemac.so needs Homebrew (https://brew.sh) for bison, autoconf and automake."
+  [[ -x "$(brew --prefix)/opt/bison/bin/bison" ]] || missing+=(bison)
+  for f in autoconf automake; do
+    command -v "${f}" >/dev/null 2>&1 || missing+=("${f}")
+  done
+  if (( ${#missing[@]} > 0 )); then
+    log "Installing build tools for winemac.so: ${missing[*]}"
+    brew install "${missing[@]}"
+  fi
+}
+
+# Exported symbols of a Mach-O library, one per line.
+exported_symbols() {
+  nm -gU "$1" | awk '{print $3}' | sort
+}
+
+# Build winemac.so from the same Wine + Wine Staging sources as the installed
+# bundle, with wine-dxmt/winemac-dxmt.patch on top.
+build_patched_winemac() {
+  local out="$1" work src build logf jobs bison_bin lib l
+  ensure_winemac_build_tools
+  log "Building patched winemac.so for Wine ${WINE_SRC_VERSION} (once per Wine version; takes several minutes)"
+  mkdir -p "${MERLOT_BUILD_DIR}"
+  logf="${MERLOT_BUILD_DIR}/winemac-build.log"
+  : >"${logf}"
+  work="$(mktemp -d "${MERLOT_BUILD_DIR}/winemac-build.XXXXXX")"
+  track_tmp "${work}"
+
+  fetch_first_candidate "${work}/wine.tar.xz" "${WINE_SRC_SHA256}" "$(wine_src_candidates)" \
+    || die "Could not download the Wine ${WINE_SRC_VERSION} source. Set WINE_SRC_URL to the right file."
+  fetch_first_candidate "${work}/staging.tar.gz" "${STAGING_SRC_SHA256}" "$(staging_src_candidates)" \
+    || die "Could not download the Wine Staging ${WINE_SRC_VERSION} source. Set STAGING_SRC_URL to the right file."
+
+  mkdir -p "${work}/src" "${work}/staging" "${work}/build"
+  tar xf "${work}/wine.tar.xz" -C "${work}/src" --strip-components 1 || die "Wine source archive failed to extract."
+  tar xf "${work}/staging.tar.gz" -C "${work}/staging" --strip-components 1 || die "Wine Staging archive failed to extract."
+  src="${work}/src"
+  bison_bin="$(brew --prefix)/opt/bison/bin"
+
+  echo "Applying Wine Staging patches (log: ${logf})"
+  PATH="${bison_bin}:${PATH}" python3 "${work}/staging/staging/patchinstall.py" \
+    DESTDIR="${src}" --all >>"${logf}" 2>&1 \
+    || die "Wine Staging patches failed to apply. See ${logf}."
+  echo "Applying wine-dxmt/winemac-dxmt.patch"
+  patch -d "${src}" -p1 --forward <"${WINEMAC_PATCH}" >>"${logf}" 2>&1 \
+    || die "winemac-dxmt.patch does not apply to Wine ${WINE_SRC_VERSION}. See ${logf}."
+
+  # Same target and architectures as the Gcenx bundle: an x86_64 Wine with
+  # i386 support, run under Rosetta. Apple's clang defaults to arm64, even
+  # under Rosetta, so the architecture is given explicitly.
+  echo "Configuring (log: ${logf})"
+  (
+    cd "${work}/build" &&
+      PATH="${bison_bin}:${PATH}" MACOSX_DEPLOYMENT_TARGET=10.15 \
+        CC="clang -arch x86_64" CXX="clang++ -arch x86_64" OBJC="clang -arch x86_64" \
+        arch -x86_64 "${src}/configure" --build=x86_64-apple-darwin \
+        --enable-archs=i386,x86_64 --disable-tests --disable-winebth_sys \
+        --without-alsa --without-capi --with-coreaudio --without-dbus --without-gphoto \
+        --without-gssapi --without-krb5 --without-netapi --without-oss --without-pulse \
+        --without-sane --without-udev --without-usb --without-v4l2 --without-va \
+        --without-wayland --without-x --without-gstreamer --without-ffmpeg --without-sdl \
+        --without-vulkan --without-freetype --without-gnutls --without-cups --without-pcap \
+        --without-pcsclite --without-inotify --without-opencl
+  ) >>"${logf}" 2>&1 || die "Configuring Wine failed. See ${logf}."
+
+  jobs="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+  echo "Compiling winemac.so with ${jobs} jobs (log: ${logf})"
+  (
+    cd "${work}/build" &&
+      PATH="${bison_bin}:${PATH}" MACOSX_DEPLOYMENT_TARGET=10.15 \
+        arch -x86_64 make -j"${jobs}" dlls/winemac.drv/winemac.so
+  ) >>"${logf}" 2>&1 || die "Compiling winemac.so failed. See ${logf}."
+
+  # winemac.so calls into ntdll.so and win32u.so, which stay Gcenx's. They
+  # must export exactly what this build's copies do, or the sources differ.
+  lib="$(wine_lib_dir)/x86_64-unix"
+  for l in ntdll win32u; do
+    if [[ "$(exported_symbols "${lib}/${l}.so")" != "$(exported_symbols "${work}/build/dlls/${l}/${l}.so")" ]]; then
+      die "The Wine ${WINE_SRC_VERSION} sources do not match the installed Wine (${l}.so differs). Set WINE_SRC_VERSION, or MERLOT_WINEMAC_PATCH=0 to skip the patch."
+    fi
+  done
+  grep -q macdrv_functions "${work}/build/dlls/winemac.drv/winemac.so" \
+    || die "The built winemac.so does not export macdrv_functions. See ${logf}."
+  cp -f "${work}/build/dlls/winemac.drv/winemac.so" "${out}"
+  echo "Built ${out}"
+}
+
+restore_winemac() {
+  local backup
+  backup="$(winemac_backup_so)"
+  [[ -f "${backup}" ]] || return 0
+  log "Restoring Wine's original winemac.so"
+  cp -pf "${backup}" "$(winemac_installed_so)"
+  rm -f "${backup}"
+  echo "Restored $(winemac_installed_so)."
+}
+
+ensure_patched_winemac() {
+  case "${MERLOT_WINEMAC_PATCH}" in
+    0)
+      restore_winemac
+      return
+      ;;
+    1) ;;
+    *) die "MERLOT_WINEMAC_PATCH must be 0 or 1." ;;
+  esac
+  log "Ensuring patched winemac.so (lets DXMT draw into game windows)"
+  [[ -f "${WINEMAC_PATCH}" ]] || die "Patch not found: ${WINEMAC_PATCH}"
+
+  local so installed backup
+  so="${MERLOT_WINEMAC_SO:-$(winemac_patched_so)}"
+  installed="$(winemac_installed_so)"
+  backup="$(winemac_backup_so)"
+  if [[ ! -f "${so}" ]]; then
+    [[ -z "${MERLOT_WINEMAC_SO}" ]] || die "MERLOT_WINEMAC_SO not found: ${MERLOT_WINEMAC_SO}"
+    build_patched_winemac "${so}"
+  fi
+  if cmp -s "${so}" "${installed}"; then
+    echo "Patched winemac.so is already installed. Skipping."
+    return
+  fi
+  mkdir -p "$(dirname "${backup}")"
+  # Keep Wine's own copy once, for MERLOT_WINEMAC_PATCH=0 and GPTK_PATH.
+  if [[ ! -f "${backup}" ]] && ! winemac_is_patched; then
+    cp -p "${installed}" "${backup}"
+  fi
+  cp -f "${so}" "${installed}"
+  echo "Installed ${so} as ${installed}."
+}
+
+# ---------------------------------------------------------------------------
 # steamwebhelper wrapper (fixes the black Steam window)
 # ---------------------------------------------------------------------------
 
@@ -960,6 +1159,10 @@ preflight_check() {
     printf '  SKIP  DXMT (GPTK_PATH is set)\n'
   else
     check_component "DXMT ${DXMT_VERSION}" "$(dxmt_candidates)" || failed=1
+    if [[ "${MERLOT_WINEMAC_PATCH}" == "1" && -z "${MERLOT_WINEMAC_SO}" ]]; then
+      check_component "Wine ${WINE_SRC_VERSION} source" "$(wine_src_candidates)" || failed=1
+      check_component "Wine Staging ${WINE_SRC_VERSION} source" "$(staging_src_candidates)" || failed=1
+    fi
   fi
   check_component "Steam installer" "$(printf '%s\t\n' "${STEAM_URL}")" || failed=1
 
@@ -995,6 +1198,7 @@ steam_logs_dir() {
 STEAM_FAILURE_SIGNATURES='webhelper.txt|Disabling GPU acceleration|Steam turned off GPU rendering for its UI because the GPU path failed to start.|Usually harmless on its own. If the window is black, check the steamwebhelper wrapper status above and restart Steam.
 webhelper_gpu.txt|Error querying driver version from DXGI Adapter|Steam'"'"'s built-in browser could not use Direct3D 11. This usually means DXMT was not loaded (see "Direct3D backend" above).|Make sure DXMT is active, then restart Steam. If it persists, try GPTK_PATH instead of DXMT.
 @wine|GL_INVALID_FRAMEBUFFER_OPERATION|Wine'"'"'s OpenGL-based D3D failed to draw a window, so DXMT was not in use. This is the usual cause of a black Steam window.|Make sure DXMT is active (see "Direct3D backend" above), then restart Steam.
+@wine|Failed to create metal view|DXMT could not attach to a game window, because Wine'"'"'s winemac.so does not export macdrv_functions. D3D11 games quit at startup.|Run with MERLOT_WINEMAC_PATCH=1 (the default) to build and install the patched winemac.so, then restart Steam.
 console_log.txt|LogonFailure|Steam'"'"'s server dropped the connection while the sign-in window was open.|Normal if the sign-in window sat idle for about a minute (Steam reconnects by itself). Only a problem if it happens while you are signing in; then turn off any VPN or proxy and check the network section below.'
 
 diagnose_network() {
@@ -1034,6 +1238,16 @@ diagnose_d3d() {
   else
     printf '  FAIL  DXMT is not active: Wine will use its own OpenGL-based D3D.\n'
     printf '        Fix: run %s once (it installs DXMT into Wine), then restart Steam.\n' "$0"
+  fi
+  if ! use_gptk; then
+    if winemac_is_patched; then
+      printf '  OK    Patched winemac.so installed (DXMT can draw into game windows)\n'
+    elif [[ "${MERLOT_WINEMAC_PATCH}" == "1" ]]; then
+      printf '  FAIL  winemac.so is not patched: D3D11 games fail with "Failed to create metal view".\n'
+      printf '        Fix: run %s once (it builds and installs the patch), then restart Steam.\n' "$0"
+    else
+      printf '  INFO  winemac.so patch disabled (MERLOT_WINEMAC_PATCH=0)\n'
+    fi
   fi
 
   local dir state
@@ -1111,6 +1325,10 @@ Useful environment variables:
   MERLOT_STEAM_ARGS            Extra steam.exe arguments
   MERLOT_WEBHELPER_WRAPPER     1=black-window fix for Steam's UI (default), 0=off
   MERLOT_WEBHELPER_FLAGS       Chromium flags the fix adds (default: --in-process-gpu --disable-gpu)
+  MERLOT_WINEMAC_PATCH         1=build and install the winemac.so that DXMT needs for games (default), 0=off
+  MERLOT_WINEMAC_SO            Use this prebuilt patched winemac.so instead of building one
+  MERLOT_BUILD_DIR             Where winemac.so is built (default: ~/Library/Caches/merlot-wine)
+  WINE_SRC_VERSION             Wine source for the build (default: ${WINE_SRC_VERSION})
 EOF
 }
 
@@ -1153,6 +1371,7 @@ main() {
   else
     ensure_dxmt_installed
     enable_dxmt_env
+    ensure_patched_winemac
   fi
   ensure_webhelper_wrapper
   launch_steam
