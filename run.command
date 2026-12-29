@@ -9,7 +9,7 @@ SCRIPT_DIR="${SCRIPT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}"
 # until you bump these. Run `./run.command --check` to see what's newer and
 # whether everything still resolves before you bump.
 WINE_VERSION="${WINE_VERSION:-11.23}"
-DXMT_VERSION="${DXMT_VERSION:-0.74}"
+DXMT_VERSION="${DXMT_VERSION:-0.81}"
 
 WINE_REPO="${WINE_REPO:-Gcenx/macOS_Wine_builds}"
 DXMT_REPO="${DXMT_REPO:-3Shain/dxmt}"
@@ -66,6 +66,16 @@ CURL_OPTS=(--fail --location --retry 5 --retry-delay 2 --connect-timeout 15)
 
 # Set by fetch_first_candidate to the URL that actually downloaded.
 FETCHED_URL=""
+
+# curl_fetch OUT URL [CURL_ARGS...]
+# Some curl builds (e.g. macOS's 8.14) exit 0 after a 404 when --retry is set,
+# despite --fail, so judge success by the final HTTP status instead.
+curl_fetch() {
+  local out="$1" url="$2" code
+  shift 2
+  code="$(curl "${CURL_OPTS[@]}" "$@" -w '%{http_code}' -o "${out}" "${url}" </dev/null)" || return 1
+  [[ "${code}" == 2* ]]
+}
 
 log() {
   printf "\n==> %s\n" "$1"
@@ -126,10 +136,10 @@ verify_sha256() {
   echo "Checksum OK (sha256 ${actual:0:16}...)"
 }
 
+# github_api PATH OUT
 github_api() {
-  curl -sS "${CURL_OPTS[@]}" --max-time 30 \
-    -H "Accept: application/vnd.github+json" \
-    "https://api.github.com/$1"
+  curl_fetch "$2" "https://api.github.com/$1" -sS --max-time 30 \
+    -H "Accept: application/vnd.github+json"
 }
 
 # JXA (JavaScript for Automation) ships with every macOS, so this needs no jq.
@@ -168,7 +178,7 @@ resolve_release_asset() {
   shift 2
   local json assets pat name url sha
   json="$(mktemp "${TMPDIR:-/tmp}/merlot-release.XXXXXX")" || return 1
-  if ! github_api "repos/${repo}/releases/tags/${tag}" >"${json}" 2>/dev/null; then
+  if ! github_api "repos/${repo}/releases/tags/${tag}" "${json}" 2>/dev/null; then
     rm -f "${json}"
     return 1
   fi
@@ -218,8 +228,11 @@ dxmt_candidates() {
   v="$(regex_escape "${DXMT_VERSION}")"
   resolve_release_asset "${DXMT_REPO}" "v${DXMT_VERSION}" \
     "^dxmt-v${v}-builtin\.tar\.gz$" \
-    "^dxmt-.*${v}.*builtin.*\.tar\.(gz|xz|bz2)$" || true
+    "^dxmt-.*${v}.*builtin.*\.tar\.(gz|xz|bz2)$" \
+    "^dxmt-v${v}\.tar\.gz$" || true
+  # 0.81 renamed dxmt-vX-builtin.tar.gz to dxmt-vX.tar.gz.
   printf '%s\t\n' \
+    "https://github.com/${DXMT_REPO}/releases/download/v${DXMT_VERSION}/dxmt-v${DXMT_VERSION}.tar.gz" \
     "https://github.com/${DXMT_REPO}/releases/download/v${DXMT_VERSION}/dxmt-v${DXMT_VERSION}-builtin.tar.gz"
 }
 
@@ -234,7 +247,7 @@ fetch_first_candidate() {
     case "${tried}" in *" ${url} "*) continue ;; esac
     tried+="${url} "
     echo "Trying ${url}"
-    if ! curl "${CURL_OPTS[@]}" -o "${out}" "${url}" </dev/null; then
+    if ! curl_fetch "${out}" "${url}"; then
       rm -f "${out}"
       continue
     fi
@@ -494,7 +507,7 @@ ensure_steam_installed() {
   if [[ ! -f "${STEAM_SETUP}" ]]; then
     echo "Downloading Steam installer..."
     track_tmp "${STEAM_SETUP}.part"
-    curl "${CURL_OPTS[@]}" -o "${STEAM_SETUP}.part" "${STEAM_URL}"
+    curl_fetch "${STEAM_SETUP}.part" "${STEAM_URL}" || die "Could not download the Steam installer from ${STEAM_URL}."
     is_windows_exe "${STEAM_SETUP}.part" || die "Steam installer download is not a Windows executable. Check ${STEAM_URL}."
     mv -f "${STEAM_SETUP}.part" "${STEAM_SETUP}"
   fi
@@ -896,7 +909,7 @@ launch_steam() {
 # ---------------------------------------------------------------------------
 
 url_reachable() {
-  curl -sS "${CURL_OPTS[@]}" --retry 2 --max-time 30 -I -o /dev/null "$1" 2>/dev/null
+  curl_fetch /dev/null "$1" -sS --retry 2 --max-time 30 -I 2>/dev/null
 }
 
 # The /releases/latest page redirects to /releases/tag/<tag>; no API quota used.

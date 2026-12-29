@@ -59,7 +59,7 @@ Defaults are the values in `run.command`.
   - Wine build version to download (default: `11.10`)
   - Must exist as a `wine-staging-${WINE_VERSION}-osx64.tar.xz` asset in the [Gcenx macOS Wine builds](https://github.com/Gcenx/macOS_Wine_builds/releases). Gcenx prunes older releases periodically, so this default will need bumping over time.
 - `DXMT_VERSION`
-  - DXMT release version to download (default: `0.74`)
+  - DXMT release version to download (default: `0.81`)
 - `WINE_ROOT`
   - Where Wine is extracted (default: `~/wine-$WINE_VERSION`)
 - `WINEPREFIX`
